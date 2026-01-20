@@ -191,28 +191,73 @@ def snmp_get_bulk(ip, oids, community=None, timeout=2, retries=1):
     
     return results
 
+def quick_port_check(ip, port=161, timeout=0.5):
+    """Quick check if port is open (much faster than SNMP)"""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(timeout)
+        sock.connect((ip, port))
+        sock.close()
+        return True
+    except:
+        return False
+
 def discover_printer(ip):
-    """Discover if device is a printer and get basic info"""
-    logger.info(f"Scanning {ip}...")
+    """Discover if device is a printer and get basic info - OPTIMIZED with multiple community strings"""
+    # Quick port check first (saves time on dead IPs)
+    if not quick_port_check(ip):
+        return None
     
-    # First check if device responds to SNMP
-    sys_name = snmp_get(ip, UNIVERSAL_OIDS["sysName"])
+    # Use shorter timeout for discovery (faster scanning)
+    discovery_timeout = float(config.get('SNMP', 'snmp_timeout')) * 0.5  # Half timeout for discovery
+    default_community = config.get('SNMP', 'snmp_community')
     
-    if not sys_name:
-        # Try common printer OIDs
-        printer_mib = snmp_get(ip, UNIVERSAL_OIDS["prtGeneralCounter"])
-        if not printer_mib:
-            logger.debug(f"{ip}: Not a printer (no SNMP response)")
-            return None
+    # Try multiple community strings (some printers use different defaults)
+    communities_to_try = [default_community, 'public', 'private', 'READ', 'read']
+    # Remove duplicates while preserving order
+    communities_to_try = list(dict.fromkeys(communities_to_try))
     
-    # Get basic printer info
+    sys_descr = None
+    sys_name = None
+    printer_mib = None
+    working_community = None
+    
+    # Try each community string until we get a response
+    for community in communities_to_try:
+        # Try sysDescr first (most reliable, contains brand info)
+        sys_descr = snmp_get(ip, UNIVERSAL_OIDS["sysDescr"], community, timeout=discovery_timeout, retries=0)
+        if sys_descr:
+            working_community = community
+            break
+        
+        # Try sysName as fallback
+        sys_name = snmp_get(ip, UNIVERSAL_OIDS["sysName"], community, timeout=discovery_timeout, retries=0)
+        if sys_name:
+            working_community = community
+            break
+        
+        # Last try: printer MIB counter (some printers only respond to this)
+        printer_mib = snmp_get(ip, UNIVERSAL_OIDS["prtGeneralCounter"], community, timeout=discovery_timeout, retries=0)
+        if printer_mib:
+            working_community = community
+            break
+    
+    # If no response with any community, device is not a printer or SNMP is disabled
+    if not sys_descr and not sys_name and not printer_mib:
+        return None
+    
+    # Use the working community for all subsequent queries
+    if not working_community:
+        working_community = default_community
+    
+    # If we got here, device responds to SNMP - get all info
     printer_info = {
         'ip': ip,
-        'sysName': sys_name,
-        'sysDescr': snmp_get(ip, UNIVERSAL_OIDS["sysDescr"]),
-        'serial': snmp_get(ip, UNIVERSAL_OIDS["prtGeneralSerialNumber"]),
-        'total_pages': snmp_get(ip, UNIVERSAL_OIDS["prtGeneralCounter"]),
-        'status': 'online' if sys_name else 'offline'
+        'sysName': sys_name or snmp_get(ip, UNIVERSAL_OIDS["sysName"], working_community, timeout=discovery_timeout, retries=0),
+        'sysDescr': sys_descr or snmp_get(ip, UNIVERSAL_OIDS["sysDescr"], working_community, timeout=discovery_timeout, retries=0),
+        'serial': snmp_get(ip, UNIVERSAL_OIDS["prtGeneralSerialNumber"], working_community, timeout=discovery_timeout, retries=0),
+        'total_pages': printer_mib or snmp_get(ip, UNIVERSAL_OIDS["prtGeneralCounter"], working_community, timeout=discovery_timeout, retries=0),
+        'status': 'online'
     }
     
     # Clean up values
@@ -222,13 +267,21 @@ def discover_printer(ip):
         printer_info['brand'] = 'Unknown'
         printer_info['model'] = printer_info['sysDescr']
         
-        # Detect brand
-        for brand in ['KONICA', 'SHARP', 'CANON', 'HP', 'XEROX', 'RICOH', 'BROTHER', 'KYOCERA', 'EPSON', 'LEXMARK']:
+        # Detect brand (expanded list)
+        for brand in ['KONICA', 'SHARP', 'CANON', 'HP', 'XEROX', 'RICOH', 'BROTHER', 'KYOCERA', 'EPSON', 'LEXMARK', 'MINOLTA', 'OKI', 'PANASONIC', 'SAMSUNG', 'TOSHIBA', 'FUJI', 'MURATEC', 'DELL']:
             if brand in desc:
                 printer_info['brand'] = brand
                 break
+    elif printer_info['sysName']:
+        # If no description, try to get brand from sysName
+        name = printer_info['sysName'].upper()
+        printer_info['model'] = printer_info['sysName']
+        for brand in ['KONICA', 'SHARP', 'CANON', 'HP', 'XEROX', 'RICOH', 'BROTHER', 'KYOCERA', 'EPSON', 'LEXMARK', 'MINOLTA']:
+            if brand in name:
+                printer_info['brand'] = brand
+                break
     
-    logger.info(f"Discovered: {printer_info.get('brand', 'Unknown')} at {ip}")
+    logger.info(f"✓ Discovered: {printer_info.get('brand', 'Unknown')} {printer_info.get('model', 'Printer')[:30]} at {ip} (community: {working_community})")
     return printer_info
 
 def get_printer_details(printer_info):
@@ -288,33 +341,46 @@ def get_printer_details(printer_info):
 
 # ==================== NETWORK SCANNING ====================
 def scan_network_range(network_range):
-    """Scan network range for printers"""
+    """Scan network range for printers - OPTIMIZED with progress reporting"""
     printers = []
     
-    # Parse network range (simple implementation)
-    # For now, scan last 50 IPs in subnet
+    # Parse network range
     base_ip = network_range.split('/')[0]
     ip_parts = base_ip.split('.')
     base_network = '.'.join(ip_parts[:3])
     
-    logger.info(f"Scanning network: {base_network}.1-254")
+    # Get scan range from config or use full range
+    max_threads = int(config.get('SCAN', 'max_threads'))
+    
+    logger.info(f"🔍 Scanning network: {base_network}.1-254 (using {max_threads} threads)")
+    start_time = time.time()
     
     # Use threading for faster scanning
-    with ThreadPoolExecutor(max_workers=int(config.get('SCAN', 'max_threads'))) as executor:
-        futures = []
+    with ThreadPoolExecutor(max_workers=max_threads) as executor:
+        futures = {}
         
         # Scan range 1-254
         for last_octet in range(1, 255):
             ip = f"{base_network}.{last_octet}"
-            futures.append(executor.submit(discover_printer, ip))
+            futures[executor.submit(discover_printer, ip)] = ip
         
-        # Collect results
+        # Collect results with progress reporting
+        completed = 0
         for future in as_completed(futures):
+            completed += 1
             result = future.result()
             if result:
                 printers.append(result)
+            
+            # Progress update every 25 IPs
+            if completed % 25 == 0:
+                elapsed = time.time() - start_time
+                rate = completed / elapsed if elapsed > 0 else 0
+                remaining = (254 - completed) / rate if rate > 0 else 0
+                logger.info(f"⏳ Progress: {completed}/254 IPs scanned ({len(printers)} printers found) | ETA: {remaining:.0f}s")
     
-    logger.info(f"Found {len(printers)} printers on network")
+    elapsed = time.time() - start_time
+    logger.info(f"✅ Scan complete: Found {len(printers)} printers in {elapsed:.1f} seconds")
     return printers
 
 # ==================== CLOUD COMMUNICATION ====================

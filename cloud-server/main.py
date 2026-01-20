@@ -630,8 +630,10 @@ async def dashboard_page():
                                                 <th>Model</th>
                                                 <th>IP Address</th>
                                                 <th>Serial</th>
+                                                <th>B&W Pages</th>
+                                                <th>Color Pages</th>
                                                 <th>Total Pages</th>
-                                                <th>Toner</th>
+                                                <th>Toner Levels</th>
                                                 <th>Status</th>
                                                 <th>Last Seen</th>
                                             </tr>
@@ -808,23 +810,38 @@ async def dashboard_page():
                         lastSeen = date.toLocaleString();
                     }
                     
-                    // Create toner bar
-                    const tonerLevel = printer.toner_black || 100;
-                    let tonerColor = '#28a745'; // Green
-                    if (tonerLevel < 20) tonerColor = '#ffc107'; // Yellow
-                    if (tonerLevel < 10) tonerColor = '#dc3545'; // Red
+                    // Create toner display for all colors
+                    function getTonerBar(level, color) {
+                        if (level === null || level === undefined) return '<small class="text-muted">N/A</small>';
+                        let barColor = '#28a745'; // Green
+                        if (level < 20) barColor = '#ffc107'; // Yellow
+                        if (level < 10) barColor = '#dc3545'; // Red
+                        return `
+                            <div class="mb-1">
+                                <small><strong>${color}:</strong></small>
+                                <div class="toner-bar" style="height: 8px;">
+                                    <div class="toner-fill" style="width: ${level}%; background-color: ${barColor};"></div>
+                                </div>
+                                <small>${level}%</small>
+                            </div>
+                        `;
+                    }
+                    
+                    const tonerDisplay = `
+                        ${getTonerBar(printer.toner_black, 'Black')}
+                        ${getTonerBar(printer.toner_cyan, 'Cyan')}
+                        ${getTonerBar(printer.toner_magenta, 'Magenta')}
+                        ${getTonerBar(printer.toner_yellow, 'Yellow')}
+                    `;
                     
                     row.innerHTML = `
                         <td><strong>${printer.model || 'Unknown'}</strong><br><small class="text-muted">${printer.brand || ''}</small></td>
                         <td><code>${printer.ip}</code></td>
                         <td><small>${printer.serial || 'N/A'}</small></td>
+                        <td><strong>${(printer.bw_pages || 0).toLocaleString()}</strong></td>
+                        <td><strong style="color: #4361ee;">${(printer.color_pages || 0).toLocaleString()}</strong></td>
                         <td>${(printer.total_pages || 0).toLocaleString()}</td>
-                        <td>
-                            <div class="toner-bar">
-                                <div class="toner-fill" style="width: ${tonerLevel}%; background-color: ${tonerColor};"></div>
-                            </div>
-                            <small>${tonerLevel}%</small>
-                        </td>
+                        <td style="min-width: 120px;">${tonerDisplay}</td>
                         <td><span class="status-badge ${statusClass}">${statusText}</span></td>
                         <td><small>${lastSeen}</small></td>
                     `;
@@ -840,7 +857,15 @@ async def dashboard_page():
                 // Calculate stats
                 const totalPrinters = allPrinters.length;
                 const totalPages = allPrinters.reduce((sum, p) => sum + (p.total_pages || 0), 0);
-                const lowToner = allPrinters.filter(p => (p.toner_black || 100) < 15).length;
+                const bwPages = allPrinters.reduce((sum, p) => sum + (p.bw_pages || 0), 0);
+                const colorPages = allPrinters.reduce((sum, p) => sum + (p.color_pages || 0), 0);
+                const lowToner = allPrinters.filter(p => {
+                    const black = p.toner_black || 100;
+                    const cyan = p.toner_cyan || 100;
+                    const magenta = p.toner_magenta || 100;
+                    const yellow = p.toner_yellow || 100;
+                    return black < 15 || cyan < 15 || magenta < 15 || yellow < 15;
+                }).length;
                 const onlinePrinters = allPrinters.filter(p => p.status === 'online').length;
                 
                 statsContainer.innerHTML = `
@@ -853,6 +878,34 @@ async def dashboard_page():
                                         <h2 class="card-title">${totalPrinters}</h2>
                                     </div>
                                     <i class="fas fa-print fa-3x opacity-50"></i>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="col-md-3">
+                        <div class="card stat-card bg-dark text-white">
+                            <div class="card-body">
+                                <div class="d-flex justify-content-between">
+                                    <div>
+                                        <h6 class="card-subtitle mb-2">B&W Pages</h6>
+                                        <h2 class="card-title">${bwPages.toLocaleString()}</h2>
+                                    </div>
+                                    <i class="fas fa-file-alt fa-3x opacity-50"></i>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="col-md-3">
+                        <div class="card stat-card" style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white;">
+                            <div class="card-body">
+                                <div class="d-flex justify-content-between">
+                                    <div>
+                                        <h6 class="card-subtitle mb-2">Color Pages</h6>
+                                        <h2 class="card-title">${colorPages.toLocaleString()}</h2>
+                                    </div>
+                                    <i class="fas fa-palette fa-3x opacity-50"></i>
                                 </div>
                             </div>
                         </div>
