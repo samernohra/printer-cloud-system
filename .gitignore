@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+.venv/
+*.egg-info/
+dist/
+build/
+
+# Environment variables (NEVER commit these!)
+.env
+.env.local
+.env.*.local
+
+# Data files (contain sensitive information)
+cloud-server/data/*.json
+!cloud-server/data/.gitkeep
+
+# Logs
+*.log
+printer_bot.log
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Bot cache
+printer-bot/oid_cache.json
+printer-bot/config.ini
+
+# Temporary files
+*.tmp
+*.bak
