@@ -12,6 +12,7 @@ import socket
 import threading
 import subprocess
 import platform
+import re
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
@@ -161,6 +162,94 @@ config = Config()
 # ==================== CONFIG HELPERS ====================
 def parse_csv(value):
     return [item.strip() for item in value.split(',') if item.strip()]
+
+def network_range_from_ip(ip):
+    if not ip:
+        return None
+    ip_parts = ip.split('.')
+    if len(ip_parts) != 4:
+        return None
+    return '.'.join(ip_parts[:3]) + '.0/24'
+
+def get_local_ip():
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.connect(("8.8.8.8", 80))
+        local_ip = sock.getsockname()[0]
+        sock.close()
+        return local_ip
+    except Exception as e:
+        logger.debug(f"Could not auto-detect local IP: {e}")
+        return None
+
+def detect_network_range():
+    local_ip = get_local_ip()
+    return network_range_from_ip(local_ip)
+
+def get_all_network_ranges():
+    networks = []
+    local_ip = get_local_ip()
+    if local_ip:
+        network_range = network_range_from_ip(local_ip)
+        if network_range:
+            networks.append(network_range)
+
+    try:
+        if platform.system() == "Windows":
+            result = subprocess.run(['ipconfig'], capture_output=True, text=True, timeout=5)
+            matches = re.findall(r'IPv4 Address[.\s]*:\s*(\d+\.\d+\.\d+\.\d+)', result.stdout)
+            for ip in matches:
+                if ip.startswith('127.') or ip.startswith('169.254.'):
+                    continue
+                network_range = network_range_from_ip(ip)
+                if network_range and network_range not in networks:
+                    networks.append(network_range)
+        else:
+            result = None
+            try:
+                result = subprocess.run(['ip', '-4', 'addr'], capture_output=True, text=True, timeout=5)
+                matches = re.findall(r'inet (\d+\.\d+\.\d+\.\d+)', result.stdout)
+            except Exception:
+                matches = []
+            if not matches:
+                try:
+                    result = subprocess.run(['ifconfig'], capture_output=True, text=True, timeout=5)
+                    matches = re.findall(r'inet (\d+\.\d+\.\d+\.\d+)', result.stdout)
+                except Exception:
+                    matches = []
+            for ip in matches:
+                if ip.startswith('127.') or ip.startswith('169.254.'):
+                    continue
+                network_range = network_range_from_ip(ip)
+                if network_range and network_range not in networks:
+                    networks.append(network_range)
+    except Exception as e:
+        logger.debug(f"Could not detect additional networks: {e}")
+
+    return networks
+
+def get_networks_to_scan():
+    configured_range = config.get('NETWORK', 'network_range')
+    networks = get_all_network_ranges()
+
+    if configured_range and configured_range not in networks:
+        if not networks or configured_range.strip() not in ['192.168.1.0/24', '']:
+            networks.insert(0, configured_range)
+
+    if not networks:
+        detected = detect_network_range()
+        if detected:
+            networks = [detected]
+        elif configured_range:
+            networks = [configured_range]
+
+    seen = set()
+    ordered = []
+    for net in networks:
+        if net and net not in seen:
+            seen.add(net)
+            ordered.append(net)
+    return ordered
 
 def get_scan_mode():
     mode = (config.get('SCAN', 'scan_mode') or 'balanced').strip().lower()
@@ -508,8 +597,16 @@ def scan_network_range(network_range):
     printers = []
     
     # Parse network range
-    base_ip = network_range.split('/')[0]
+    if not network_range:
+        logger.warning("No network range provided for scanning")
+        return printers
+    base_ip = network_range.split('/')[0].strip()
     ip_parts = base_ip.split('.')
+    if len(ip_parts) != 4:
+        logger.warning(f"Invalid network range: {network_range}")
+        return printers
+    if '/' in network_range and not network_range.endswith('/24'):
+        logger.info(f"Note: scanning /24 segment of {network_range}")
     base_network = '.'.join(ip_parts[:3])
     
     # Get scan range from config or use full range
@@ -700,8 +797,22 @@ def main_loop():
             # If no cached printers, scan network
             if not printers:
                 logger.info("Starting network scan...")
-                network_range = config.get('NETWORK', 'network_range')
-                printers = scan_network_range(network_range)
+                networks = get_networks_to_scan()
+                if networks:
+                    logger.info(f"Networks to scan: {', '.join(networks)}")
+                else:
+                    logger.warning("No networks detected. Check network settings.")
+                printers = []
+                for network_range in networks:
+                    printers.extend(scan_network_range(network_range))
+                # Remove duplicates (same IP)
+                seen_ips = set()
+                unique_printers = []
+                for p in printers:
+                    if p['ip'] not in seen_ips:
+                        seen_ips.add(p['ip'])
+                        unique_printers.append(p)
+                printers = unique_printers
                 
                 if printers:
                     save_discovery_cache(printers)
@@ -873,8 +984,18 @@ if __name__ == "__main__":
             test_discovery()
         elif command == "discover":
             print("\nStarting network discovery...")
-            network_range = config.get('NETWORK', 'network_range')
-            printers = scan_network_range(network_range)
+            networks = get_networks_to_scan()
+            printers = []
+            for network_range in networks:
+                printers.extend(scan_network_range(network_range))
+            # Remove duplicates (same IP)
+            seen_ips = set()
+            unique_printers = []
+            for p in printers:
+                if p['ip'] not in seen_ips:
+                    seen_ips.add(p['ip'])
+                    unique_printers.append(p)
+            printers = unique_printers
             print(f"\nFound {len(printers)} printers")
             for p in printers:
                 print(f"  - {p.get('ip')}: {p.get('sysDescr', 'Unknown')}")
