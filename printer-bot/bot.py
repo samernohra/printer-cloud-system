@@ -10,6 +10,8 @@ import sys
 import os
 import socket
 import threading
+import subprocess
+import platform
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
@@ -115,11 +117,19 @@ class Config:
             'bot_id': '',
             'site_id': '',
             'scan_interval': '300',  # 5 minutes
+            'scan_mode': 'balanced',
             'network_range': '192.168.1.0/24',
             'snmp_community': 'public',
+            'snmp_communities': 'public,private',
             'snmp_timeout': '2',
             'snmp_retries': '1',
-            'max_threads': '20',
+            'snmp_versions': '2c,1',
+            'snmp_discovery_timeout': '0.8',
+            'snmp_discovery_retries': '0',
+            'probe_ports': '9100,515,631',
+            'probe_timeout_ms': '200',
+            'ping_timeout_ms': '300',
+            'max_threads': '50',
             'auto_register': 'true'
         }
         
@@ -148,139 +158,282 @@ class Config:
 
 config = Config()
 
+# ==================== CONFIG HELPERS ====================
+def parse_csv(value):
+    return [item.strip() for item in value.split(',') if item.strip()]
+
+def get_scan_mode():
+    mode = (config.get('SCAN', 'scan_mode') or 'balanced').strip().lower()
+    if mode not in ['fast', 'balanced', 'exhaustive']:
+        return 'balanced'
+    return mode
+
+def get_snmp_versions():
+    raw = config.get('SNMP', 'snmp_versions')
+    models = []
+    for item in parse_csv(raw or ''):
+        if item.lower() in ['2c', 'v2c', '2']:
+            models.append(1)
+        elif item.lower() in ['1', 'v1']:
+            models.append(0)
+    if not models:
+        models = [1, 0]
+    return models
+
+def get_snmp_communities():
+    raw = config.get('SNMP', 'snmp_communities')
+    communities = parse_csv(raw or '')
+    default = config.get('SNMP', 'snmp_community')
+    if default and default not in communities:
+        communities.insert(0, default)
+    if not communities:
+        communities = ['public']
+    return list(dict.fromkeys([c for c in communities if c]))
+
+def get_probe_ports():
+    raw = config.get('SCAN', 'probe_ports')
+    ports = []
+    for item in parse_csv(raw or ''):
+        try:
+            port = int(item)
+        except ValueError:
+            continue
+        if 1 <= port <= 65535:
+            ports.append(port)
+    return ports
+
+def normalize_snmp_value(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    lower_text = text.lower()
+    if lower_text.startswith('no such') or lower_text in ['nosuchobject', 'nosuchinstance']:
+        return None
+    return text
+
+def ping_host(ip, timeout_ms):
+    try:
+        timeout_ms = int(timeout_ms)
+    except (TypeError, ValueError):
+        timeout_ms = 300
+    if timeout_ms <= 0:
+        return False
+    system = platform.system()
+    try:
+        if system == "Windows":
+            command = ["ping", "-n", "1", "-w", str(timeout_ms), ip]
+        else:
+            timeout_s = max(1, int(round(timeout_ms / 1000.0)))
+            command = ["ping", "-c", "1", "-W", str(timeout_s), ip]
+        result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return result.returncode == 0
+    except Exception as e:
+        logger.debug(f"Ping failed for {ip}: {e}")
+        return False
+
+def probe_ports_open(ip, ports, timeout_ms):
+    try:
+        timeout_s = float(timeout_ms) / 1000.0
+    except (TypeError, ValueError):
+        timeout_s = 0.2
+    for port in ports:
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(timeout_s)
+            if sock.connect_ex((ip, port)) == 0:
+                sock.close()
+                return True
+            sock.close()
+        except Exception:
+            continue
+    return False
+
+def host_is_candidate(ip):
+    ports = get_probe_ports()
+    probe_timeout_ms = config.get('SCAN', 'probe_timeout_ms')
+    ping_timeout_ms = config.get('SCAN', 'ping_timeout_ms')
+    if ports and probe_ports_open(ip, ports, probe_timeout_ms):
+        return True
+    return ping_host(ip, ping_timeout_ms)
+
 # ==================== SNMP HELPER FUNCTIONS ====================
-def snmp_get(ip, oid, community=None, timeout=2, retries=1):
+def snmp_get(ip, oid, community=None, timeout=2, retries=1, mp_model=None, return_model=False):
     """Get a single SNMP value from printer"""
     if community is None:
         community = config.get('SNMP', 'snmp_community')
-    
-    try:
-        iterator = getCmd(
-            SnmpEngine(),
-            CommunityData(community, mpModel=1),
-            UdpTransportTarget((ip, 161), timeout=timeout, retries=retries),
-            ContextData(),
-            ObjectType(ObjectIdentity(oid))
-        )
-        
-        errorIndication, errorStatus, errorIndex, varBinds = next(iterator)
-        
-        if errorIndication:
-            logger.debug(f"SNMP error on {ip}: {errorIndication}")
-            return None
-        elif errorStatus:
-            logger.debug(f"SNMP error on {ip}: {errorStatus}")
-            return None
-        else:
-            for varBind in varBinds:
-                return str(varBind[1])
-    except Exception as e:
-        logger.debug(f"SNMP exception on {ip}: {e}")
-        return None
-    
-    return None
+    mp_models = [mp_model] if mp_model is not None else get_snmp_versions()
 
-def snmp_get_bulk(ip, oids, community=None, timeout=2, retries=1):
-    """Get multiple SNMP values efficiently"""
+    for model in mp_models:
+        try:
+            iterator = getCmd(
+                SnmpEngine(),
+                CommunityData(community, mpModel=model),
+                UdpTransportTarget((ip, 161), timeout=timeout, retries=retries),
+                ContextData(),
+                ObjectType(ObjectIdentity(oid))
+            )
+
+            errorIndication, errorStatus, errorIndex, varBinds = next(iterator)
+
+            if errorIndication or errorStatus:
+                continue
+            for varBind in varBinds:
+                value = normalize_snmp_value(varBind[1])
+                if value is not None:
+                    return (value, model) if return_model else value
+        except Exception as e:
+            logger.debug(f"SNMP exception on {ip} (v{model}): {e}")
+            continue
+
+    return (None, None) if return_model else None
+
+def snmp_get_multi(ip, oids, community=None, timeout=2, retries=1, mp_model=None, return_model=False):
+    """Get multiple SNMP values in a single request"""
     if community is None:
         community = config.get('SNMP', 'snmp_community')
-    
-    results = {}
-    for oid in oids:
-        results[oid] = snmp_get(ip, oid, community, timeout, retries)
-    
-    return results
+    mp_models = [mp_model] if mp_model is not None else get_snmp_versions()
 
-def quick_port_check(ip, port=161, timeout=0.5):
-    """Quick check if port is open (much faster than SNMP)"""
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.settimeout(timeout)
-        sock.connect((ip, port))
-        sock.close()
-        return True
-    except:
-        return False
+    for model in mp_models:
+        results = {oid: None for oid in oids}
+        try:
+            iterator = getCmd(
+                SnmpEngine(),
+                CommunityData(community, mpModel=model),
+                UdpTransportTarget((ip, 161), timeout=timeout, retries=retries),
+                ContextData(),
+                *[ObjectType(ObjectIdentity(oid)) for oid in oids]
+            )
+
+            errorIndication, errorStatus, errorIndex, varBinds = next(iterator)
+
+            if errorIndication or errorStatus:
+                continue
+            for varBind in varBinds:
+                oid_str = str(varBind[0])
+                value = normalize_snmp_value(varBind[1])
+                if oid_str in results:
+                    results[oid_str] = value
+            return (results, model) if return_model else results
+        except Exception as e:
+            logger.debug(f"SNMP exception on {ip} (v{model}): {e}")
+            continue
+
+    empty = {oid: None for oid in oids}
+    return (empty, None) if return_model else empty
+
+def snmp_get_bulk(ip, oids, community=None, timeout=2, retries=1, mp_model=None):
+    """Get multiple SNMP values efficiently"""
+    return snmp_get_multi(ip, oids, community, timeout, retries, mp_model=mp_model)
 
 def discover_printer(ip):
-    """Discover if device is a printer and get basic info - OPTIMIZED with multiple community strings"""
-    # Quick port check first (saves time on dead IPs)
-    if not quick_port_check(ip):
-        return None
-    
-    # Use shorter timeout for discovery (faster scanning)
-    discovery_timeout = float(config.get('SNMP', 'snmp_timeout')) * 0.5  # Half timeout for discovery
-    default_community = config.get('SNMP', 'snmp_community')
-    
-    # Try multiple community strings (some printers use different defaults)
-    communities_to_try = [default_community, 'public', 'private', 'READ', 'read']
-    # Remove duplicates while preserving order
-    communities_to_try = list(dict.fromkeys(communities_to_try))
-    
+    """Discover if device is a printer and get basic info"""
+    scan_mode = get_scan_mode()
+    is_candidate = True
+    if scan_mode in ['fast', 'balanced']:
+        is_candidate = host_is_candidate(ip)
+        if not is_candidate and scan_mode == 'fast':
+            return None
+
+    # Use separate discovery timeout for faster scans
+    try:
+        discovery_timeout = float(config.get('SNMP', 'snmp_discovery_timeout'))
+    except (TypeError, ValueError):
+        discovery_timeout = float(config.get('SNMP', 'snmp_timeout'))
+    try:
+        discovery_retries = int(config.get('SNMP', 'snmp_discovery_retries'))
+    except (TypeError, ValueError):
+        discovery_retries = 0
+
+    communities_to_try = get_snmp_communities()
+    if scan_mode == 'balanced' and not is_candidate:
+        communities_to_try = communities_to_try[:1]
+        discovery_timeout = min(discovery_timeout, 0.5)
+
     sys_descr = None
     sys_name = None
     printer_mib = None
     working_community = None
-    
-    # Try each community string until we get a response
+    working_mp_model = None
+
+    oids_to_try = [
+        UNIVERSAL_OIDS["sysDescr"],
+        UNIVERSAL_OIDS["sysName"],
+        UNIVERSAL_OIDS["prtGeneralCounter"]
+    ]
+
     for community in communities_to_try:
-        # Try sysDescr first (most reliable, contains brand info)
-        sys_descr = snmp_get(ip, UNIVERSAL_OIDS["sysDescr"], community, timeout=discovery_timeout, retries=0)
-        if sys_descr:
+        values, mp_model = snmp_get_multi(
+            ip,
+            oids_to_try,
+            community=community,
+            timeout=discovery_timeout,
+            retries=discovery_retries,
+            return_model=True
+        )
+        sys_descr = values.get(UNIVERSAL_OIDS["sysDescr"])
+        sys_name = values.get(UNIVERSAL_OIDS["sysName"])
+        printer_mib = values.get(UNIVERSAL_OIDS["prtGeneralCounter"])
+        if sys_descr or sys_name or printer_mib:
             working_community = community
+            working_mp_model = mp_model
             break
-        
-        # Try sysName as fallback
-        sys_name = snmp_get(ip, UNIVERSAL_OIDS["sysName"], community, timeout=discovery_timeout, retries=0)
-        if sys_name:
-            working_community = community
-            break
-        
-        # Last try: printer MIB counter (some printers only respond to this)
-        printer_mib = snmp_get(ip, UNIVERSAL_OIDS["prtGeneralCounter"], community, timeout=discovery_timeout, retries=0)
-        if printer_mib:
-            working_community = community
-            break
-    
-    # If no response with any community, device is not a printer or SNMP is disabled
+
     if not sys_descr and not sys_name and not printer_mib:
         return None
-    
-    # Use the working community for all subsequent queries
+
     if not working_community:
-        working_community = default_community
-    
-    # If we got here, device responds to SNMP - get all info
-    printer_info = {
-        'ip': ip,
-        'sysName': sys_name or snmp_get(ip, UNIVERSAL_OIDS["sysName"], working_community, timeout=discovery_timeout, retries=0),
-        'sysDescr': sys_descr or snmp_get(ip, UNIVERSAL_OIDS["sysDescr"], working_community, timeout=discovery_timeout, retries=0),
-        'serial': snmp_get(ip, UNIVERSAL_OIDS["prtGeneralSerialNumber"], working_community, timeout=discovery_timeout, retries=0),
-        'total_pages': printer_mib or snmp_get(ip, UNIVERSAL_OIDS["prtGeneralCounter"], working_community, timeout=discovery_timeout, retries=0),
-        'status': 'online'
-    }
-    
-    # Clean up values
-    if printer_info['sysDescr']:
-        # Extract brand and model from description
-        desc = printer_info['sysDescr'].upper()
-        printer_info['brand'] = 'Unknown'
-        printer_info['model'] = printer_info['sysDescr']
-        
-        # Detect brand (expanded list)
+        working_community = config.get('SNMP', 'snmp_community')
+
+    detected_brand = 'Unknown'
+    if sys_descr:
+        desc = sys_descr.upper()
         for brand in ['KONICA', 'SHARP', 'CANON', 'HP', 'XEROX', 'RICOH', 'BROTHER', 'KYOCERA', 'EPSON', 'LEXMARK', 'MINOLTA', 'OKI', 'PANASONIC', 'SAMSUNG', 'TOSHIBA', 'FUJI', 'MURATEC', 'DELL']:
             if brand in desc:
-                printer_info['brand'] = brand
+                detected_brand = brand
                 break
-    elif printer_info['sysName']:
-        # If no description, try to get brand from sysName
-        name = printer_info['sysName'].upper()
-        printer_info['model'] = printer_info['sysName']
+    elif sys_name:
+        name = sys_name.upper()
         for brand in ['KONICA', 'SHARP', 'CANON', 'HP', 'XEROX', 'RICOH', 'BROTHER', 'KYOCERA', 'EPSON', 'LEXMARK', 'MINOLTA']:
             if brand in name:
-                printer_info['brand'] = brand
+                detected_brand = brand
                 break
-    
+
+    serial_oid = UNIVERSAL_OIDS["prtGeneralSerialNumber"]
+    if detected_brand == "CANON" and "serial_number" in BRAND_OIDS.get("CANON", {}):
+        serial_oid = BRAND_OIDS["CANON"]["serial_number"]
+
+    printer_info = {
+        'ip': ip,
+        'sysName': sys_name or snmp_get(ip, UNIVERSAL_OIDS["sysName"], working_community, timeout=discovery_timeout, retries=discovery_retries, mp_model=working_mp_model),
+        'sysDescr': sys_descr or snmp_get(ip, UNIVERSAL_OIDS["sysDescr"], working_community, timeout=discovery_timeout, retries=discovery_retries, mp_model=working_mp_model),
+        'serial': snmp_get(ip, serial_oid, working_community, timeout=discovery_timeout, retries=discovery_retries, mp_model=working_mp_model),
+        'total_pages': printer_mib or snmp_get(ip, UNIVERSAL_OIDS["prtGeneralCounter"], working_community, timeout=discovery_timeout, retries=discovery_retries, mp_model=working_mp_model),
+        'status': 'online',
+        'community': working_community,
+        'snmp_mp_model': working_mp_model
+    }
+
+    if printer_info['sysDescr']:
+        desc = printer_info['sysDescr'].upper()
+        printer_info['brand'] = detected_brand
+        printer_info['model'] = printer_info['sysDescr']
+        if detected_brand == 'Unknown':
+            for brand in ['KONICA', 'SHARP', 'CANON', 'HP', 'XEROX', 'RICOH', 'BROTHER', 'KYOCERA', 'EPSON', 'LEXMARK', 'MINOLTA', 'OKI', 'PANASONIC', 'SAMSUNG', 'TOSHIBA', 'FUJI', 'MURATEC', 'DELL']:
+                if brand in desc:
+                    printer_info['brand'] = brand
+                    break
+    elif printer_info['sysName']:
+        name = printer_info['sysName'].upper()
+        printer_info['brand'] = detected_brand
+        printer_info['model'] = printer_info['sysName']
+        if detected_brand == 'Unknown':
+            for brand in ['KONICA', 'SHARP', 'CANON', 'HP', 'XEROX', 'RICOH', 'BROTHER', 'KYOCERA', 'EPSON', 'LEXMARK', 'MINOLTA']:
+                if brand in name:
+                    printer_info['brand'] = brand
+                    break
+
     logger.info(f"✓ Discovered: {printer_info.get('brand', 'Unknown')} {printer_info.get('model', 'Printer')[:30]} at {ip} (community: {working_community})")
     return printer_info
 
@@ -288,6 +441,16 @@ def get_printer_details(printer_info):
     """Get detailed information from discovered printer"""
     ip = printer_info['ip']
     brand = printer_info.get('brand', '').upper()
+    community = printer_info.get('community')
+    mp_model = printer_info.get('snmp_mp_model')
+    try:
+        snmp_timeout = float(config.get('SNMP', 'snmp_timeout'))
+    except (TypeError, ValueError):
+        snmp_timeout = 2
+    try:
+        snmp_retries = int(config.get('SNMP', 'snmp_retries'))
+    except (TypeError, ValueError):
+        snmp_retries = 1
     
     details = printer_info.copy()
     
@@ -296,7 +459,7 @@ def get_printer_details(printer_info):
     for key in toner_keys:
         oid = UNIVERSAL_OIDS.get(key)
         if oid:
-            value = snmp_get(ip, oid)
+            value = snmp_get(ip, oid, community=community, timeout=snmp_timeout, retries=snmp_retries, mp_model=mp_model)
             if value and value.isdigit():
                 details[key.replace('Level', '')] = int(value)
     
@@ -307,13 +470,13 @@ def get_printer_details(printer_info):
     # Try brand-specific counters first
     if brand in BRAND_OIDS:
         for bw_oid in BRAND_OIDS[brand].get('bw_counter', []):
-            value = snmp_get(ip, bw_oid)
+            value = snmp_get(ip, bw_oid, community=community, timeout=snmp_timeout, retries=snmp_retries, mp_model=mp_model)
             if value and value.isdigit():
                 details['bw_pages'] = int(value)
                 break
         
         for color_oid in BRAND_OIDS[brand].get('color_counter', []):
-            value = snmp_get(ip, color_oid)
+            value = snmp_get(ip, color_oid, community=community, timeout=snmp_timeout, retries=snmp_retries, mp_model=mp_model)
             if value and value.isdigit():
                 details['color_pages'] = int(value)
                 break
@@ -330,7 +493,7 @@ def get_printer_details(printer_info):
     # Get other supplies if available
     for key, oid in UNIVERSAL_OIDS.items():
         if 'Level' in key and key not in toner_keys:
-            value = snmp_get(ip, oid)
+            value = snmp_get(ip, oid, community=community, timeout=snmp_timeout, retries=snmp_retries, mp_model=mp_model)
             if value and value.isdigit():
                 details[key] = int(value)
     
@@ -351,8 +514,9 @@ def scan_network_range(network_range):
     
     # Get scan range from config or use full range
     max_threads = int(config.get('SCAN', 'max_threads'))
+    scan_mode = get_scan_mode()
     
-    logger.info(f"🔍 Scanning network: {base_network}.1-254 (using {max_threads} threads)")
+    logger.info(f"🔍 Scanning network: {base_network}.1-254 (mode: {scan_mode}, threads: {max_threads})")
     start_time = time.time()
     
     # Use threading for faster scanning

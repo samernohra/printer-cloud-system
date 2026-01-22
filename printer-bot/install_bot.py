@@ -49,11 +49,19 @@ api_token =
 bot_id = 
 site_id = 
 scan_interval = 300
+scan_mode = balanced
 network_range = 192.168.1.0/24
 snmp_community = public
+snmp_communities = public,private
 snmp_timeout = 2
 snmp_retries = 1
-max_threads = 20
+snmp_versions = 2c,1
+snmp_discovery_timeout = 0.8
+snmp_discovery_retries = 0
+probe_ports = 9100,515,631
+probe_timeout_ms = 200
+ping_timeout_ms = 300
+max_threads = 50
 auto_register = true
 
 [CLOUD]
@@ -64,12 +72,20 @@ network_range = 192.168.1.0/24
 
 [SNMP]
 snmp_community = public
+snmp_communities = public,private
 snmp_timeout = 2
 snmp_retries = 1
+snmp_versions = 2c,1
+snmp_discovery_timeout = 0.8
+snmp_discovery_retries = 0
 
 [SCAN]
 scan_interval = 300
-max_threads = 20
+scan_mode = balanced
+probe_ports = 9100,515,631
+probe_timeout_ms = 200
+ping_timeout_ms = 300
+max_threads = 50
 
 [BOT]
 bot_id = 
