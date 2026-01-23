@@ -745,36 +745,6 @@ def upload_printer_data(printer_data):
         logger.error(f"Upload error for {printer_data['ip']}: {e}")
         return False
 
-def save_discovery_cache(printers):
-    """Save discovered printers to cache file"""
-    cache_data = {
-        'last_discovery': datetime.now().isoformat(),
-        'printers_found': len(printers),
-        'printers': printers
-    }
-    
-    with open('oid_cache.json', 'w') as f:
-        json.dump(cache_data, f, indent=2, default=str)
-    
-    logger.info(f"Discovery cache saved: {len(printers)} printers")
-
-def load_discovery_cache():
-    """Load previously discovered printers from cache"""
-    if os.path.exists('oid_cache.json'):
-        try:
-            with open('oid_cache.json', 'r') as f:
-                cache_data = json.load(f)
-            
-            # Check if cache is recent (less than 24 hours old)
-            last_discovery = datetime.fromisoformat(cache_data['last_discovery'])
-            if (datetime.now() - last_discovery).total_seconds() < 86400:
-                logger.info(f"Loaded {len(cache_data['printers'])} printers from cache")
-                return cache_data['printers']
-        except Exception as e:
-            logger.warning(f"Could not load cache: {e}")
-    
-    return []
-
 # ==================== MAIN BOT LOGIC ====================
 def main_loop():
     """Main monitoring loop"""
@@ -787,37 +757,30 @@ def main_loop():
         if not register_bot():
             logger.warning("Registration failed, will retry later")
     
-    # Load cached printers or scan network
-    printers = load_discovery_cache()
-    
     scan_interval = int(config.get('SCAN', 'scan_interval'))
     
     while True:
         try:
-            # If no cached printers, scan network
+            # Always scan all detected networks each cycle
+            logger.info("Starting network scan...")
+            networks = get_networks_to_scan()
+            if networks:
+                logger.info(f"Networks to scan: {', '.join(networks)}")
+            else:
+                logger.warning("No networks detected. Check network settings.")
+            printers = []
+            for network_range in networks:
+                printers.extend(scan_network_range(network_range))
+            # Remove duplicates (same IP)
+            seen_ips = set()
+            unique_printers = []
+            for p in printers:
+                if p['ip'] not in seen_ips:
+                    seen_ips.add(p['ip'])
+                    unique_printers.append(p)
+            printers = unique_printers
             if not printers:
-                logger.info("Starting network scan...")
-                networks = get_networks_to_scan()
-                if networks:
-                    logger.info(f"Networks to scan: {', '.join(networks)}")
-                else:
-                    logger.warning("No networks detected. Check network settings.")
-                printers = []
-                for network_range in networks:
-                    printers.extend(scan_network_range(network_range))
-                # Remove duplicates (same IP)
-                seen_ips = set()
-                unique_printers = []
-                for p in printers:
-                    if p['ip'] not in seen_ips:
-                        seen_ips.add(p['ip'])
-                        unique_printers.append(p)
-                printers = unique_printers
-                
-                if printers:
-                    save_discovery_cache(printers)
-                else:
-                    logger.warning("No printers found on network")
+                logger.warning("No printers found on network")
             
             # Monitor each printer
             logger.info(f"Monitoring {len(printers)} printers...")
@@ -841,18 +804,11 @@ def main_loop():
                     # Mark as offline
                     printer['status'] = 'offline'
             
-            # Save updated cache
-            save_discovery_cache(printers)
-            
             logger.info(f"Monitoring cycle complete. Next scan in {scan_interval} seconds")
             logger.info("-" * 60)
             
             # Wait for next scan
             time.sleep(scan_interval)
-            
-            # Rescan network every 6 hours
-            if int(time.time()) % (6 * 3600) < scan_interval:
-                printers = []  # Force rescan
             
         except KeyboardInterrupt:
             logger.info("Bot stopped by user")
